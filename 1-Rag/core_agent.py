@@ -211,6 +211,7 @@ def create_agent(vector_store, bm25_index=None, bm25_corpus=None):
     def search_indian_kanoon(query: str):
         """
         Searches the Indian Kanoon database for legal cases and statutes.
+        Always use this tool when the user asks for relevant cases, precedents, or specific Indian laws like Article 22, CrPC 154, or Rent Control Act.
         """
         perf_monitor.start_timer()
         print(f"DEBUG: Indian Kanoon Tool called with query: {query}")
@@ -232,16 +233,18 @@ def create_agent(vector_store, bm25_index=None, bm25_corpus=None):
         try:
             data = cached_api_call(make_api_call, f"indian_kanoon_{query}")
             
-            docs = data.get('docs', [])[:3]
+            docs = data.get('docs', [])[:5] # Get top 5 instead of 3
             if not docs:
                 perf_monitor.end_timer("api_calls")
                 return "No relevant documents found on Indian Kanoon."
             
             results = []
             for doc in docs:
-                title = doc.get('title', 'No Title')[:100]
-                snippet = doc.get('headline', 'No Snippet')[:200]
-                results.append(f"Title: {title}\nSnippet: {snippet}\n")
+                title = doc.get('title', 'No Title')
+                snippet = doc.get('headline', 'No Snippet')
+                doc_id = doc.get('tid')
+                url = f"https://indiankanoon.org/doc/{doc_id}/" if doc_id else "No URL"
+                results.append(f"Title: {title}\nURL: {url}\nSnippet: {snippet}\n")
             
             content = "\n\n".join(results)
             perf_monitor.end_timer("api_calls")
@@ -400,7 +403,17 @@ WINNING PREDICTION REQUIREMENTS:
 TOOL USAGE INSTRUCTIONS:
 - Whenever the user specifies a particular court (e.g., "[Jurisdiction Context: Delhi High Court]"), you MUST pass `jurisdiction="Delhi High Court"` to `search_legal_docs` tool.
 - If the user asks for cases from all courts, do not pass the jurisdiction parameter or pass "All".
+- **MANDATORY KANOON SEARCH**: For queries regarding:
+  1. Rights of Arrested Persons / Article 22 / DK Basu Guidelines
+  2. Filing an FIR / CrPC Section 154
+  3. Illegal Eviction / Rent Control Act / Transfer of Property Act, 1882
+  You MUST call `search_indian_kanoon` to fetch real-world case links. 
+- Ensure that the cases you cite are highly relevant to the specific user query.
 - Use summarize_legal_document when the user asks you to summarize an uploaded document or case text.
+- **CITATION FORMAT**:
+  - For local PDF docs: Use `[SOURCE:chunk_id]`.
+  - For Indian Kanoon results: Use `[SOURCE:kanoon_TID]` where TID is the document ID found in the URL.
+  - This ensures they appear in the final response as interactive citations.
 
 Use tools wisely."""
         

@@ -1,8 +1,10 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User, Book, Loader2, Paperclip, FileText, CheckCircle2, AlertTriangle, Download } from 'lucide-react';
+import React, { useRef, useEffect, useState } from 'react';
+import { Send, Bot, User, Book, Loader2, Paperclip, FileText, CheckCircle2, AlertTriangle, Download, MessageSquare } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import axios from 'axios';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion } from 'framer-motion';
+import { askLegalQuestion } from '@/lib/api';
+import { resolveActiveAiConfig } from '@/lib/aiKeyStore';
 
 const CitationBadge = ({ href, children }) => {
     if (!href?.startsWith('citation:')) {
@@ -13,9 +15,9 @@ const CitationBadge = ({ href, children }) => {
     const [data, setData] = useState(null);
     useEffect(() => {
         if (open && !data) {
-            axios.post('http://localhost:8000/resolve-citations', { chunk_ids: [chunkId] })
-                .then(res => setData(res.data.citations[0] || {source: "Unknown", excerpt: "No data", page: "?"}))
-                .catch(err => setData({source: "Error", excerpt: "Failed to load", page: "?"}));
+            axios.post(`${API_URL}/resolve-citations`, { chunk_ids: [chunkId] })
+                .then(res => setData(res.data.citations[0] || { source: 'Unknown', excerpt: 'No data', page: '?' }))
+                .catch(() => setData({ source: 'Error', excerpt: 'Failed to load', page: '?' }));
         }
     }, [open, data, chunkId]);
 
@@ -29,22 +31,24 @@ const CitationBadge = ({ href, children }) => {
                     <button onClick={() => setOpen(false)} className="absolute top-1 right-2 w-4 h-4 text-slate-400">x</button>
                     {data ? (
                         <>
-                            <div className="font-bold text-indigo-800 break-all pr-4">{data.source} (Pg {data.page})</div>
+                            <div className="font-bold text-indigo-800 break-all pr-4">{data.source} {data.page !== 'N/A' ? `(Pg ${data.page})` : ''}</div>
                             <div className="text-slate-600 mt-1 italic leading-relaxed">"{data.excerpt}..."</div>
+                            {data.url && (
+                                <a href={data.url} target="_blank" rel="noopener noreferrer" className="mt-2 block text-indigo-600 font-bold hover:underline">
+                                    View Full Document →
+                                </a>
+                            )}
                         </>
-                    ) : <Loader2 className="w-4 h-4 animate-spin text-indigo-500"/>}
+                    ) : <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />}
                 </div>
             )}
         </span>
     );
 };
 
-const API_URL = 'http://localhost:8000';
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
-export default function ChatInterface() {
-    const [messages, setMessages] = useState([
-        { role: 'assistant', content: 'Hello! I am Lumina Copilot. How can I help you with your legal research today?', isSystem: false }
-    ]);
+export default function ChatInterface({ messages, setMessages }) {
     const [input, setInput] = useState('');
     const [loading, setLoading] = useState(false);
     const [uploadingPdf, setUploadingPdf] = useState(false);
@@ -59,27 +63,10 @@ export default function ChatInterface() {
     };
 
     useEffect(scrollToBottom, [messages]);
-    
-    // Session Persistence
-    useEffect(() => {
-        const saved = localStorage.getItem('lumina_chat_history');
-        if (saved) {
-            try {
-                const parsed = JSON.parse(saved);
-                if (parsed.length > 0) setMessages(parsed);
-            } catch(e) {}
-        }
-    }, []);
 
     useEffect(() => {
-        if (messages.length > 1) {
-            localStorage.setItem('lumina_chat_history', JSON.stringify(messages));
-        }
-    }, [messages]);
-    
-    useEffect(() => {
         const handleSendToChat = (e) => {
-            setInput(prev => prev + (prev ? '\n\n' : '') + e.detail);
+            setInput(prev => prev + (prev ? '\\n\\n' : '') + e.detail);
         };
         window.addEventListener('sendToChat', handleSendToChat);
         return () => window.removeEventListener('sendToChat', handleSendToChat);
@@ -88,9 +75,9 @@ export default function ChatInterface() {
     const handleExport = async (format) => {
         try {
             const response = await axios.post(`${API_URL}/export/session`, {
-                messages: messages.filter(m => !m.isSystem), 
-                format, 
-                title: "Lumina Research Session"
+                messages: messages.filter(m => !m.isSystem),
+                format,
+                title: 'Lumina Research Session'
             }, { responseType: 'blob' });
             const url = window.URL.createObjectURL(new Blob([response.data]));
             const link = document.createElement('a');
@@ -99,7 +86,7 @@ export default function ChatInterface() {
             document.body.appendChild(link);
             link.click();
             link.parentNode.removeChild(link);
-        } catch(e) { console.error('Export failed:', e) }
+        } catch (e) { console.error('Export failed:', e); }
     };
 
     const handleSend = async () => {
@@ -114,28 +101,41 @@ export default function ChatInterface() {
         setLoading(true);
 
         try {
-            // Format history for API (exclude system upload messages)
-            const history = messages
-                .filter(m => !m.isSystem)
-                .map(m => ({ role: m.role, content: m.content }));
+            const activeAi = resolveActiveAiConfig();
+            let aiMessage;
 
-            const response = await axios.post(`${API_URL}/chat`, {
-                message: userMessage.content,
-                history: history,
-                language: language,
-                jurisdiction: jurisdiction
-            });
+            if (activeAi) {
+                const response = await askLegalQuestion(userMessage.content);
+                aiMessage = {
+                    role: 'assistant',
+                    content: response.answer,
+                    sources: response.sources,
+                    isSystem: false
+                };
+            } else {
+                const history = messages
+                    .filter(m => !m.isSystem)
+                    .map(m => ({ role: m.role, content: m.content }));
 
-            const aiMessage = {
-                role: 'assistant',
-                content: response.data.response,
-                sources: response.data.sources,
-                isSystem: false
-            };
+                const response = await axios.post(`${API_URL}/chat`, {
+                    message: userMessage.content,
+                    history: history,
+                    language,
+                    jurisdiction
+                });
+
+                aiMessage = {
+                    role: 'assistant',
+                    content: response.data.response,
+                    sources: response.data.sources,
+                    isSystem: false
+                };
+            }
 
             setMessages(prev => [...prev, aiMessage]);
         } catch (error) {
-            setMessages(prev => [...prev, { role: 'assistant', content: 'Sorry, I encountered an error extracting information.', isSystem: false }]);
+            const detail = error?.message || 'Sorry, I encountered an error extracting information.';
+            setMessages(prev => [...prev, { role: 'assistant', content: detail, isSystem: false }]);
             console.error('Chat error:', error);
         } finally {
             setLoading(false);
@@ -154,7 +154,6 @@ export default function ChatInterface() {
             await axios.post(`${API_URL}/upload`, formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
             });
-            // Add system message to chat
             const sysMessage = {
                 role: 'system',
                 content: `Processed document: ${file.name}. It is now in my knowledge base. You can ask me questions about it.`,
@@ -178,10 +177,8 @@ export default function ChatInterface() {
 
     return (
         <div className="flex flex-col h-[calc(100vh-7.5rem)] bg-nyaya-bg border border-nyaya-border overflow-hidden relative shadow-2xl rounded-2xl">
-            {/* Ambient Background Effect */}
             <div className="absolute inset-0 bg-nyaya-accent/5 blur-[100px] pointer-events-none rounded-full top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1/2 h-1/2 mix-blend-multiply opacity-20"></div>
 
-            {/* Context & Settings Bar (Redesigned) */}
             <div className="bg-nyaya-bg/90 backdrop-blur-md border-b border-nyaya-border p-4 px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 z-10 relative">
                 <div className="flex flex-wrap items-center gap-4">
                     <div className="flex flex-col gap-1.5">
@@ -223,8 +220,8 @@ export default function ChatInterface() {
 
                 <div className="hidden lg:flex items-center gap-4">
                     <div className="flex bg-nyaya-surface border rounded-lg shadow-sm overflow-hidden text-xs">
-                        <button onClick={() => handleExport('pdf')} className="px-3 py-1.5 hover:bg-slate-100 border-r flex items-center gap-1 font-bold text-slate-600"><Download size={14}/> PDF</button>
-                        <button onClick={() => handleExport('docx')} className="px-3 py-1.5 hover:bg-slate-100 flex items-center gap-1 font-bold text-slate-600"><Download size={14}/> DOCX</button>
+                        <button onClick={() => handleExport('pdf')} className="px-3 py-1.5 hover:bg-slate-100 border-r flex items-center gap-1 font-bold text-slate-600"><Download size={14} /> PDF</button>
+                        <button onClick={() => handleExport('docx')} className="px-3 py-1.5 hover:bg-slate-100 flex items-center gap-1 font-bold text-slate-600"><Download size={14} /> DOCX</button>
                     </div>
                     <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-nyaya-primary/10 border border-nyaya-primary/20 text-nyaya-primary text-xs font-semibold">
                         <Bot size={14} />
@@ -233,7 +230,6 @@ export default function ChatInterface() {
                 </div>
             </div>
 
-            {/* Messages Area */}
             <div className="flex-1 overflow-y-auto p-4 md:p-8 space-y-8 relative z-10 custom-scrollbar scroll-smooth flex flex-col">
                 {messages.length === 0 ? (
                     <div className="flex-1 flex flex-col items-center justify-center text-center px-4 animate-in fade-in zoom-in duration-300">
@@ -241,19 +237,15 @@ export default function ChatInterface() {
                             <MessageSquare size={32} />
                         </div>
                         <h2 className="text-xl font-bold text-nyaya-text mb-2">Research Assistant</h2>
-                        <p className="text-nyaya-muted max-w-sm">
-                            Ask a legal question or upload a PDF to begin
-                        </p>
+                        <p className="text-nyaya-muted max-w-sm">Ask a legal question or upload a PDF to begin</p>
                     </div>
-                ) : (
-                    messages.map((msg, idx) => (
+                ) : (messages.map((msg, idx) => (
                     <motion.div
                         initial={{ opacity: 0, y: 15 }}
                         animate={{ opacity: 1, y: 0 }}
                         key={idx}
                         className={`flex gap-4 w-full max-w-[95%] mx-auto ${msg.role === 'user' ? 'flex-row-reverse' : ''} ${msg.isSystem ? 'justify-center mx-auto max-w-full pt-4' : ''}`}
                     >
-                        {/* System Message (Upload Confirmation) */}
                         {msg.isSystem ? (
                             <div className={`px-4 py-2.5 rounded-xl text-xs font-medium flex items-center gap-2 border shadow-sm backdrop-blur-sm ${msg.isError ? 'bg-red-50 text-red-600 border-red-200' : 'bg-green-50 text-green-700 border-green-200'}`}>
                                 {msg.isError ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
@@ -261,35 +253,18 @@ export default function ChatInterface() {
                             </div>
                         ) : (
                             <>
-                                {/* Avatar */}
-                                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm border
-                                  ${msg.role === 'user'
-                                        ? 'bg-nyaya-text text-nyaya-bg border-nyaya-text'
-                                        : 'bg-nyaya-surface text-nyaya-primary border-nyaya-border'}`}>
+                                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm border ${msg.role === 'user' ? 'bg-nyaya-text text-nyaya-bg border-nyaya-text' : 'bg-nyaya-surface text-nyaya-primary border-nyaya-border'}`}>
                                     {msg.role === 'user' ? <User size={18} strokeWidth={2.5} /> : <Bot size={18} />}
                                 </div>
-
-                                {/* Bubble */}
-                                <div className={`flex-1 min-w-0 space-y-3`}>
-                                    <div className={`p-5 text-[15px] leading-relaxed shadow-sm
-                                        ${msg.role === 'user'
-                                            ? 'bg-nyaya-surface text-nyaya-text rounded-2xl rounded-tr-sm border border-nyaya-border/50'
-                                            : 'bg-nyaya-bg text-nyaya-text border-l-2 border-l-nyaya-primary/50  pl-6 py-2' // Minimalist list view style for AI
-                                        }`}>
-
-                                        {/* Name Label for AI */}
+                                <div className="flex-1 min-w-0 space-y-3">
+                                    <div className={`p-5 text-[15px] leading-relaxed shadow-sm ${msg.role === 'user' ? 'bg-nyaya-surface text-nyaya-text rounded-2xl rounded-tr-sm border border-nyaya-border/50' : 'bg-nyaya-bg text-nyaya-text border-l-2 border-l-nyaya-primary/50 pl-6 py-2'}`}>
                                         {msg.role === 'assistant' && (
                                             <div className="text-[10px] font-bold text-nyaya-primary uppercase tracking-widest mb-3 flex items-center gap-2">
                                                 Lumina Copilot
                                             </div>
                                         )}
-
                                         {msg.role === 'assistant' ? (
-                                            <div className="prose prose-sm max-w-none 
-                                                prose-p:my-2 prose-p:text-nyaya-muted prose-p:leading-7
-                                                prose-headings:text-nyaya-text prose-headings:font-medium prose-headings:mt-6 prose-headings:mb-3
-                                                prose-strong:text-nyaya-text
-                                                prose-code:bg-nyaya-surface prose-code:text-nyaya-primary prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:border prose-code:border-nyaya-border/50">
+                                            <div className="prose prose-sm max-w-none prose-p:my-2 prose-p:text-nyaya-muted prose-p:leading-7 prose-headings:text-nyaya-text prose-headings:font-medium prose-headings:mt-6 prose-headings:mb-3 prose-strong:text-nyaya-text prose-code:bg-nyaya-surface prose-code:text-nyaya-primary prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:border prose-code:border-nyaya-border/50">
                                                 <ReactMarkdown components={{ a: CitationBadge }}>
                                                     {(() => {
                                                         let count = 1;
@@ -302,16 +277,48 @@ export default function ChatInterface() {
                                         )}
                                     </div>
 
-                                    {/* Sources */}
                                     {msg.sources && msg.sources.length > 0 ? (
-                                        <div className="flex flex-wrap gap-2 mt-3 p-3 bg-nyaya-surface/50 rounded-xl border border-nyaya-border/30">
+                                        <div className="flex flex-wrap gap-3 mt-3 p-4 bg-nyaya-surface/50 rounded-xl border border-nyaya-border/30">
                                             <div className="w-full text-[10px] font-bold text-nyaya-muted uppercase tracking-widest mb-1 pl-1">Sources Cited</div>
-                                            {msg.sources.map((src, i) => (
-                                                <span key={i} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-nyaya-bg border border-nyaya-border rounded-lg text-[11px] font-semibold tracking-wide text-nyaya-muted shadow-sm hover:border-nyaya-primary/30 transition-colors cursor-default">
-                                                    <Book size={12} className="text-nyaya-primary" />
-                                                    {src.type}
-                                                </span>
-                                            ))}
+                                            {msg.sources.map((src, i) => {
+                                                const title = src.title || src.law_reference || src.authority || src.type || `Source ${i + 1}`;
+                                                const subtitle = src.law_reference || src.authority || src.source || null;
+                                                return (
+                                                    <div key={i} className="min-w-[220px] max-w-[320px] px-3.5 py-3 bg-nyaya-bg border border-nyaya-border rounded-xl shadow-sm hover:border-nyaya-primary/30 transition-all group/card">
+                                                        <div className="flex flex-col h-full">
+                                                            <div className="flex items-start gap-2 mb-2">
+                                                                <Book size={13} className="text-nyaya-primary mt-0.5 shrink-0" />
+                                                                <div className="min-w-0 flex-1">
+                                                                    <div className="text-[12px] font-bold text-nyaya-text leading-snug line-clamp-2">{title}</div>
+                                                                    {subtitle && subtitle !== title ? (
+                                                                        <div className="text-[11px] text-nyaya-muted mt-1 leading-relaxed line-clamp-1">{subtitle}</div>
+                                                                    ) : null}
+                                                                    {src.keywords && (
+                                                                        <div className="flex flex-wrap gap-1 mt-2">
+                                                                            {src.keywords.slice(0, 3).map(kw => (
+                                                                                <span key={kw} className="text-[9px] px-1.5 py-0.5 bg-nyaya-bg border border-nyaya-border rounded text-nyaya-muted font-bold uppercase tracking-tighter">
+                                                                                    {kw}
+                                                                                </span>
+                                                                            ))}
+                                                                        </div>
+                                                                    )}
+                                                                </div>
+                                                            </div>
+                                                            {src.url && src.url !== "No URL" && (
+                                                                <a 
+                                                                    href={src.url} 
+                                                                    target="_blank" 
+                                                                    rel="noopener noreferrer" 
+                                                                    className="mt-auto pt-2 border-t border-nyaya-border/50 text-[10px] font-black uppercase tracking-wider text-nyaya-primary flex items-center gap-1.5 hover:text-nyaya-primary/80 transition-colors"
+                                                                >
+                                                                    View Case on Kanoon
+                                                                    <div className="w-1 h-1 rounded-full bg-nyaya-primary/40 group-hover/card:scale-150 transition-transform"></div>
+                                                                </a>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     ) : (
                                         <div className="pt-2"></div>
@@ -320,7 +327,7 @@ export default function ChatInterface() {
                             </>
                         )}
                     </motion.div>
-                )))}
+                ))) }
 
                 {loading && (
                     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex gap-4 w-full max-w-[95%] mx-auto">
@@ -339,11 +346,8 @@ export default function ChatInterface() {
                 <div ref={messagesEndRef} className="h-4" />
             </div>
 
-            {/* Input Handling (Redesigned) */}
             <div className="p-2 md:p-3 border-t border-nyaya-border bg-nyaya-bg/95 backdrop-blur-xl relative z-10">
                 <div className="w-full max-w-[98%] mx-auto flex gap-2 items-end relative bg-nyaya-surface border border-nyaya-border rounded-2xl p-1.5 focus-within:ring-1 focus-within:ring-nyaya-primary/50 focus-within:border-nyaya-primary/50 transition-all shadow-inner">
-
-                    {/* Inline PDF Upload */}
                     <input
                         type="file"
                         ref={fileInputRef}

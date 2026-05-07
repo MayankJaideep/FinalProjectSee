@@ -403,13 +403,48 @@ async def chat_endpoint(request: ChatRequest, client_id: str = Depends(SimpleRat
                 print(f"⚠️ Translation to {request.language} failed: {e}")
         
         sources = []
+        seen_urls = set()
+        # Import ToolMessage for type checking
+        from langchain_core.messages import ToolMessage
+        
         for msg in final_state["messages"]:
+            # Extract tool calls for generic info
             if hasattr(msg, "tool_calls") and msg.tool_calls:
                 for tool_call in msg.tool_calls:
-                    sources.append({
-                        "type": tool_call['name'],
-                        "args": str(tool_call['args'])
-                    })
+                    # Skip adding generic tool calls if they are search_indian_kanoon, 
+                    # as we'll extract detailed info from ToolMessages
+                    if tool_call['name'] != "search_indian_kanoon":
+                        sources.append({
+                            "type": tool_call['name'],
+                            "args": str(tool_call['args'])
+                        })
+            
+            # Extract actual content from ToolMessages (specifically Indian Kanoon)
+            if isinstance(msg, ToolMessage):
+                # Robust name checking - ToolMessage might have 'name' or we check content markers
+                is_kanoon = getattr(msg, "name", "") == "search_indian_kanoon" or "URL: https://indiankanoon.org" in str(msg.content)
+                
+                if is_kanoon:
+                    content = str(msg.content)
+                    # Use regex for more robust URL and Title extraction
+                    import re
+                    # Look for blocks starting with Title:
+                    entries = re.split(r'\n\s*\n', content)
+                    for entry in entries:
+                        title_match = re.search(r'Title:\s*(.*)', entry)
+                        url_match = re.search(r'URL:\s*(https?://[^\s]+)', entry)
+                        
+                        if title_match and url_match:
+                            title = title_match.group(1).strip()
+                            url = url_match.group(1).strip()
+                            if url not in seen_urls:
+                                seen_urls.add(url)
+                                sources.append({
+                                    "title": title,
+                                    "source": "Indian Kanoon",
+                                    "url": url,
+                                    "type": "case_law"
+                                })
         
         response_obj = ChatResponse(response=final_message, sources=sources, cached=False)
         
@@ -444,22 +479,81 @@ class SimilarityRequest(BaseModel):
 @timing_decorator
 async def similar_cases_endpoint(request: SimilarityRequest, client_id: str = Depends(SimpleRateLimiter(limit=30, window=60))):
     try:
-        if not state.vector_store:
-            raise HTTPException(status_code=500, detail="Vector store not initialized. Upload documents first.")
+        # 1. Fetch from Local Vector Store (optional backup)
+        local_docs = []
+        if state.vector_store:
+            try:
+                is_faiss = hasattr(state.vector_store, 'index') or state.vector_store.__class__.__name__ == 'FAISS'
+                if request.jurisdiction and request.jurisdiction != "All":
+                    if is_faiss:
+                        local_docs = state.vector_store.similarity_search(request.description, k=2, filter={"jurisdiction": request.jurisdiction})
+                    else:
+                        local_docs = state.vector_store.similarity_search(request.description, k=2, filter=f"jurisdiction == '{request.jurisdiction}'")
+                else:
+                    local_docs = state.vector_store.similarity_search(request.description, k=2)
+            except Exception as e:
+                logger.warning(f"Local search failed: {e}")
             
-        # We need raw similarity search to get the Document objects.
-        # Handle the syntactic difference between Langchain Milvus (expr="string") and FAISS (filter={"dict"})
-        is_faiss = hasattr(state.vector_store, 'index') or state.vector_store.__class__.__name__ == 'FAISS'
+        # 2. Fetch from Indian Kanoon for REAL cases
+        kanoon_docs_formatted = []
+        api_token = os.getenv("INDIAN_KANOON_API_TOKEN")
+        if api_token:
+            try:
+                import requests
+                # Multi-tier search strategy
+                stop_words = {'the', 'and', 'was', 'were', 'that', 'this', 'with', 'from', 'they', 'case', 'court', 'legal', 'judge'}
+                clean_words = [w for w in request.description.lower().split() if w.isalnum() and len(w) > 3 and w not in stop_words]
+                
+                # Round 1: Specific keywords + Jurisdiction
+                jurisdiction_str = request.jurisdiction if request.jurisdiction and request.jurisdiction != "All" else ""
+                search_query = " ".join(clean_words[:8]) + " " + jurisdiction_str
+                
+                search_url = "https://api.indiankanoon.org/search/"
+                headers = {"Authorization": f"Token {api_token}"}
+                params = {"formInput": search_query.strip(), "pagenum": 0}
+                res = requests.post(search_url, headers=headers, data=params, timeout=10)
+                
+                docs = []
+                if res.status_code == 200:
+                    docs = res.json().get('docs', [])
+                
+                # Round 3: Thematic Fallback (Issues only)
+                if not docs and clean_words:
+                    # Identify core legal topics (murder, rape, bail, etc.)
+                    legal_topics = {'murder', 'rape', 'bail', 'fraud', 'theft', 'cheating', 'eviction', 'tenancy', 'consumer'}
+                    thematic_words = [w for w in clean_words if w in legal_topics]
+                    if thematic_words:
+                        thematic_query = " ".join(thematic_words) + " " + jurisdiction_str
+                        params["formInput"] = thematic_query.strip()
+                        res = requests.post(search_url, headers=headers, data=params, timeout=10)
+                        if res.status_code == 200:
+                            docs = res.json().get('docs', [])
+
+                for doc in docs[:5]:
+                    title = doc.get('title', 'Unknown Case')
+                    doc_id = doc.get('tid')
+                    url = f"https://indiankanoon.org/doc/{doc_id}/" if doc_id else ""
+                    snippet = doc.get('headline', '')
+                    kanoon_docs_formatted.append(f"CASE [Source: Indian Kanoon]:\nTitle: {title}\nURL: {url}\nSnippet: {snippet}\n")
+            except Exception as e:
+                logger.error(f"Kanoon search failed in dashboard: {e}")
+
+        # Combine results - prioritize Kanoon to avoid mock data
+        context_blocks = kanoon_docs_formatted
         
-        if request.jurisdiction and request.jurisdiction != "All":
-            if is_faiss:
-                similar_docs = state.vector_store.similarity_search(request.description, k=5, filter={"jurisdiction": request.jurisdiction})
+        # Only add local docs if they don't look like mock data or if we have no Kanoon results
+        for doc in local_docs:
+            source = doc.metadata.get('source', 'Local Database')
+            # If the source contains 'mock' or 'example', skip it unless we have nothing else
+            if 'mock' in source.lower() or 'example' in source.lower() or 'test' in source.lower():
+                if len(context_blocks) < 3:
+                    context_blocks.append(f"CASE [Source: {source}]:\n{doc.page_content[:800]}\n")
             else:
-                similar_docs = state.vector_store.similarity_search(request.description, k=5, filter=f"jurisdiction == '{request.jurisdiction}'")
-        else:
-            similar_docs = state.vector_store.similarity_search(request.description, k=5)
+                context_blocks.append(f"CASE [Source: {source}]:\n{doc.page_content[:800]}\n")
         
-        if not similar_docs:
+        num_cases = len(context_blocks)
+        
+        if num_cases == 0:
             return {
                 "analytics": {
                     "winRate": 0,
@@ -473,26 +567,8 @@ async def similar_cases_endpoint(request: SimilarityRequest, client_id: str = De
                 },
                 "cases": []
             }
-            
-        # 2. Extract snippets and metadata for the frontend
-        precedents = []
-        context_blocks = []
-        for i, doc in enumerate(similar_docs):
-            source = doc.metadata.get('source', 'Unknown Document')
-            page = doc.metadata.get('page', '?')
-            snippet = doc.page_content[:800] # Limit size
-            
-            precedents.append({
-                "id": i + 1,
-                "source": source,
-                "page": page,
-                "snippet": snippet
-            })
-            
-            context_blocks.append(f"CASE {i+1} [{source}]:\n{snippet}\n")
-            
-        # 3. Use ChatGroq to analyze the outcomes of these specific cases and generate structured UI data
-        # 3. Use ChatGroq to analyze the outcomes of these specific cases and generate structured UI data
+
+        # 3. Use ChatGroq to analyze
         from langchain_groq import ChatGroq
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_core.output_parsers import JsonOutputParser
@@ -512,36 +588,28 @@ async def similar_cases_endpoint(request: SimilarityRequest, client_id: str = De
             legalSimilarity: str
             tags: List[str]
             reason: str
+            url: Optional[str] = ""
             
         class CasesList(BaseModel):
             cases: List[PrecedentCase]
 
         parser = JsonOutputParser(pydantic_object=CasesList)
-
         llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0.1)
         
-        analysis_prompt = """You are a legal expert analyzing historical precedents for a Prediction Dashboard.
-Given the user's case description and {num_cases} similar historical cases retrieved from our database, generate a structured JSON object containing a list of 'cases'.
+        analysis_prompt = """You are a strict legal analyst for a Precedent Engine.
+Given the user's case description and {num_cases} real historical cases, generate a structured JSON object.
 
-Extract and synthesize ONLY the 'cases' array for the specific {num_cases} precedents provided below.
-- id: integer starting from 1
-- name: deduce a case name from the snippet (e.g. "State v. Sharma")
-- year: integer (guess based on context or use recent year)
-- court: court name
-- match: semantic match percentage (0-100)
-- outcome: EXACTLY ONE OF "Allowance", "Dismissal", or "Settlement"
-- duration_months: integer, estimate resolution time in months based on dates in context, or 0 if unknown
-- factSimilarity: "High", "Medium", or "Low"
-- legalSimilarity: "High", "Medium", or "Low"
-- tags: Array of 2-3 legal tags (e.g. ["Bail", "PMLA"])
-- reason: 1-2 sentences explaining the court's reasoning and ratio decidendi based on the snippet.
+CRITICAL RULES:
+1. ONLY use the cases provided in the context below. 
+2. DO NOT invent case names. NEVER return "State vs. XYZ", "Rahul Meena vs. State", or any other placeholder names.
+3. If the context contains no relevant cases, return an empty "cases" list.
+4. Extract EXACT titles, years, and URLs from the context.
 
 User's Case: {user_desc}
 
---- RETRIEVED PRECEDENTS ---
+--- REAL CASE CONTEXT (ONLY USE THESE) ---
 {context}
 
-CRITICAL: Return ONLY valid JSON format matching the schema rules.
 {format_instructions}
 """
         prompt = ChatPromptTemplate.from_template(analysis_prompt)
@@ -549,7 +617,7 @@ CRITICAL: Return ONLY valid JSON format matching the schema rules.
         
         try:
             output_json = chain.invoke({
-                "num_cases": len(similar_docs),
+                "num_cases": num_cases,
                 "user_desc": request.description,
                 "context": "".join(context_blocks),
                 "format_instructions": parser.get_format_instructions()
@@ -786,6 +854,27 @@ async def visualize_timeline(request: dict):
 class CitationRequest(BaseModel):
     chunk_ids: List[str]
 
+@app.get("/api/kanoon/search")
+async def kanoon_search_proxy(q: str):
+    """Proxy endpoint for Indian Kanoon search to bypass CORS and use server-side token."""
+    api_token = os.getenv("INDIAN_KANOON_API_TOKEN")
+    if not api_token:
+        return []
+    
+    try:
+        import requests
+        search_url = "https://api.indiankanoon.org/search/"
+        headers = {"Authorization": f"Token {api_token}"}
+        params = {"formInput": q, "pagenum": 0}
+        res = requests.post(search_url, headers=headers, data=params, timeout=10)
+        if res.status_code == 200:
+            data = res.json()
+            return data.get('docs', [])
+        return []
+    except Exception as e:
+        logger.error(f"Kanoon proxy failed: {e}")
+        return []
+
 @app.post("/resolve-citations")
 async def resolve_citations(request: CitationRequest):
     from core_agent import CITATION_STORE
@@ -793,6 +882,15 @@ async def resolve_citations(request: CitationRequest):
     for cid in request.chunk_ids:
         if cid in CITATION_STORE:
             results.append(CITATION_STORE[cid])
+        elif cid.startswith("kanoon_"):
+            # If it's a kanoon ID, return a link to Indian Kanoon
+            tid = cid.replace("kanoon_", "")
+            results.append({
+                "source": "Indian Kanoon",
+                "excerpt": f"View full case details on Indian Kanoon. Document ID: {tid}",
+                "page": "N/A",
+                "url": f"https://indiankanoon.org/doc/{tid}/"
+            })
     return {"citations": results}
 
 class ExportRequest(BaseModel):
@@ -899,66 +997,7 @@ async def argument_builder(request: ArgumentBuilderRequest):
         logger.error(f"Argument Builder failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Failed to build argument")
 
-class DeadlineTrackerRequest(BaseModel):
-    filing_date: str
-    case_type: str
 
-@app.post("/deadline-tracker")
-async def deadline_tracker(request: DeadlineTrackerRequest):
-    from datetime import datetime, timedelta
-    
-    try:
-        base_date = datetime.strptime(request.filing_date, "%Y-%m-%d")
-        
-        # Hardcoded Commercial Courts Act Deadlines
-        deadlines = [
-            {
-                "name": "Written Statement",
-                "days_offset": 30,
-                "max_offset": 120,
-                "source": "Order VIII Rule 1 CPC (Commercial)",
-                "critical": True
-            },
-            {
-                "name": "Filing of Documents",
-                "days_offset": 30,
-                "max_offset": 30,
-                "source": "Order XI Rule 1",
-                "critical": False
-            },
-            {
-                "name": "Case Management Hearing",
-                "days_offset": 30 + 28,  # approx 4 weeks after pleadings
-                "max_offset": 30 + 28,
-                "source": "Order XV-A",
-                "critical": True
-            },
-            {
-                "name": "Conclusion of Trial",
-                "days_offset": 30 + 28 + 180,  # 6 months after issues
-                "max_offset": 30 + 28 + 180,
-                "source": "Comm Courts Act Sec 16",
-                "critical": False
-            }
-        ]
-        
-        computed = []
-        now = datetime.now()
-        for d in deadlines:
-            due_date = base_date + timedelta(days=d["days_offset"])
-            days_remaining = (due_date - now).days
-            
-            computed.append({
-                "name": d["name"],
-                "due_date": due_date.strftime("%Y-%m-%d"),
-                "days_remaining": days_remaining,
-                "urgency": "red" if days_remaining < 7 else ("amber" if days_remaining < 21 else "green"),
-                "source": d["source"]
-            })
-            
-        return {"deadlines": computed}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid date format: {str(e)}")
 
 
 if __name__ == "__main__":
